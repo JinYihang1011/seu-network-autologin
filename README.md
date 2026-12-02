@@ -16,7 +16,7 @@ Python 3 标准库实现，无第三方依赖，已在 Windows 11 + SEU-ISP 上�
 - **避免重复认证**：已在线且外网可达时跳过；切网后重新识别当前连接
 - **认证入口发现**：ISP 首次读取学校门户声明的 HTTPS 端口；两种校园 Wi-Fi 遇到接口错误时都可重新发现
 - **单实例锁**：两个任务同时被唤醒时只跑一个，不会重复提交
-- **直连门户**：从物理 Wi-Fi 网卡连接校内网关，保留学校域名的 HTTPS 证书校验
+- **直连门户**：从物理 Wi-Fi 网卡连接校内网关，保留学校域名的 HTTPS 证书校验；配好代理放行规则后，**Clash 等 TUN 模式常开也能正常认证**（见下文「和代理软件共存」）
 - **顺手关掉「登录到网络」弹窗**：装任务时自动关掉 Windows 那个联网验证弹窗（可一键恢复，见下文）
 
 ## 支持的网络与服务类型
@@ -180,13 +180,64 @@ HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet
 
 本工具自己的外网校验请求的是**同一个网址**，不受影响，认证正确性和速度都没有任何变化。
 
-**代价**：Windows 不再知道「这个网络需要登录」。万一认证没成功（比如密码改了、开着 Clash 的 TUN、
+**代价**：Windows 不再知道「这个网络需要登录」。万一认证没成功（比如密码改了、开着 Clash 的 TUN 且未按「和代理软件共存」放行、
 门户改版），托盘图标可能仍然显示已连接，也不会再弹窗提醒你 —— 记得看 `login.log`。
 另外，如果以后做过「网络重置」或某些大版本更新，这个值可能被改回 `1`，弹窗就会回来，重跑一次即可。
 
 **恢复弹窗**：双击 `4-恢复联网验证弹窗.cmd`（或管理员 PowerShell 跑 `signin_popup.ps1 -Restore`）。
 想重新关掉：双击 `3-关闭联网验证弹窗.cmd`。
 装任务时**不想要**这一步：管理员 PowerShell 跑 `install_tasks.ps1 -KeepSignInPopup`。
+
+## 和代理软件共存（Clash 等 TUN 模式）
+
+默认认证流程会**从物理 Wi-Fi 网卡直连校内网关的 IP**（如 `10.80.128.2`），不经过系统代理。
+但 Clash 一类工具的 **TUN 模式**会接管默认路由和 DNS（fake-ip）：去门户的流量被送进代理隧道，
+脚本可能报 `未发现校园网认证门户`，或把 `198.18.x.x`（fake-ip 段）当成自己的源地址，导致认证失败。
+
+两种处理方式，任选其一。
+
+**方式 A：认证期间不开 TUN**（最省事）
+
+- 手动认证时先关 TUN；
+- 或让 Clash 晚于开机认证启动（本工具开机时由 SYSTEM 任务先跑）。
+
+**方式 B：给校园网加放行规则，TUN 常开也能认证**
+
+2026-12-03 实测通过（Clash Verge 2.5.10 + 本仓库 v1.0.10）：在 Clash Verge 的「全局扩展脚本」
+（`profiles/Script.js`，内容是 `function main(config, profileName) { ... }`）里加下面两段，保存后在 Verge 里重载配置：
+
+```js
+function main(config, profileName) {
+  // 1) 校园网域名不要走 fake-ip
+  config.dns = config.dns || {};
+  var filter = Array.isArray(config.dns['fake-ip-filter']) ? config.dns['fake-ip-filter'].slice() : [];
+  ['+.seu.edu.cn', '+.msftconnecttest.com', '+.msftncsi.com'].forEach(function (d) {
+    if (filter.indexOf(d) === -1) filter.push(d);
+  });
+  config.dns['fake-ip-filter'] = filter;
+
+  // 2) 校园网域名和校内网段全部 DIRECT
+  var prepend = [
+    'DOMAIN-SUFFIX,seu.edu.cn,DIRECT',
+    'IP-CIDR,10.80.128.2/32,DIRECT,no-resolve',
+    'IP-CIDR,10.9.10.100/32,DIRECT,no-resolve',
+    'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'
+  ];
+  var rules = Array.isArray(config.rules) ? config.rules : [];
+  var existing = {};
+  rules.forEach(function (r) { existing[r] = true; });
+  config.rules = prepend.filter(function (r) { return !existing[r]; }).concat(rules);
+
+  return config;
+}
+```
+
+几个要点：
+
+- Clash Verge 会用自己的 TUN 设置覆盖脚本里改的 `tun.route-exclude-address`，所以**不用**去动 TUN 排除地址，靠上面的 `DIRECT` 规则就够了。
+- 默认 `login_mode: "auto"` + 默认门户地址时，认证走物理网卡和门户 IP，加规则后即可。
+- 自定义了 `portal_urls` / `portal_login_base`（旧版流程走域名 `w.seu.edu.cn`）时，TUN 下 DNS 可能仍解析不到，建议还是先关 TUN。
+- 验证：`python seu_isp_login.py --once`，日志出现「门户确认该网卡已在线 … 外网探测通过」即正常；想测真实重登，可先 `python logout.py` 注销再跑。
 
 ## 验证（不用重启）
 
@@ -249,7 +300,7 @@ LICENSE                 MIT
 | `重新发现 HTTPS … 入口` | 门户提供了不同的可识别入口，脚本会重新核对在线状态 |
 | `门户需要新的认证方式` | 网页使用了当前版本不支持的方式，可用浏览器继续认证 |
 | `门户拒绝认证` | 检查一卡通号、密码和运营商后缀 |
-| `未发现校园网认证门户` | 请求到不了门户：确认连着校园网；开着 Clash 的 TUN 模式会劫持去门户的路由，需要关掉 TUN 或让 Clash 晚于认证启动 |
+| `未发现校园网认证门户` | 请求到不了门户：确认连着校园网；Clash 等工具的 TUN 模式会劫持去门户的路由/DNS——关掉 TUN、让 Clash 晚于认证启动，或按「和代理软件共存」给校园网加 DIRECT 规则 |
 | `已有另一个认证实例在运行，本次跳过` | 两个任务同时被唤醒，属正常 |
 | 托盘不再弹「需要操作 / 登录到网络」 | 正常，弹窗已按上文关掉；想恢复双击 `4-恢复联网验证弹窗.cmd` |
 
